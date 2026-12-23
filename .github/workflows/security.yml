@@ -1,0 +1,112 @@
+name: Venture security gates
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  local-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements-demons-eye.txt
+      - run: python -m pip install -r requirements-demons-eye.txt Flask Werkzeug
+      - name: Tenant isolation and application security regression tests (blocking)
+        run: python -m pytest -v tests/test_application.py
+      - name: PostgreSQL RLS live isolation tests (blocking; PostgreSQL service required)
+        timeout-minutes: 10
+        shell: bash
+        env:
+          DEMONS_EYE_RLS_TEST_DATABASE_URL: postgresql+psycopg://demon_runtime:demon_runtime_ci_password@127.0.0.1:55432/demons_eye_test
+          DEMONS_EYE_RLS_ADMIN_URL: postgresql+psycopg://demon_fixture:demon_fixture_ci_password@127.0.0.1:55432/demons_eye_test
+          DEMONS_EYE_RLS_CONTEXT_SECRET: ci-only-rls-context-signing-key-32bytes-minimum
+        run: |
+          docker network create demon-isolated-test
+          docker rm -f demon-pg-test >/dev/null 2>&1 || true
+          docker run --detach --rm --name demon-pg-test -e POSTGRES_DB=demons_eye_test -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=pg-ci-bootstrap-strong -p 55432:5432 postgres:16
+          for i in $(seq 1 40); do docker exec demon-pg-test pg_isready -U postgres -d demons_eye_test && break; sleep 2; done
+          export DEMONS_EYE_DATABASE_URL=postgresql+psycopg://postgres:pg-ci-bootstrap-strong@127.0.0.1:55432/demons_eye_test
+          python -m alembic upgrade head
+          docker exec -i demon-pg-test psql -U postgres -d demons_eye_test <<'SQL'
+          ALTER ROLE demon_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD 'demon_runtime_ci_password';
+          ALTER ROLE community_reader LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOBYPASSRLS PASSWORD 'community_reader_ci_password';
+          CREATE ROLE demon_fixture LOGIN SUPERUSER BYPASSRLS PASSWORD 'demon_fixture_ci_password';
+          GRANT USAGE ON SCHEMA public TO demon_runtime, community_reader, demon_fixture;
+          GRANT SELECT,INSERT,DELETE ON users TO demon_fixture;
+          GRANT SELECT ON users TO demon_runtime;
+          GRANT INSERT(id,email,password_hash,alias) ON users TO demon_runtime;
+          GRANT UPDATE(alias,password_hash) ON users TO demon_runtime;
+          GRANT SELECT,INSERT,UPDATE,DELETE ON ideas,idea_evaluations,agent_findings,research_sources,enhanced_concepts,pitch_packages,uploads,idea_graveyard,bookmarks,user_sessions,notifications TO demon_runtime;
+          GRANT INSERT,SELECT ON audit_logs TO demon_runtime;
+          GRANT USAGE,SELECT ON SEQUENCE audit_logs_id_seq TO demon_runtime;
+          GRANT SELECT,INSERT,UPDATE,DELETE ON community_ideas TO demon_runtime;
+          GRANT SELECT ON community_ideas TO community_reader;
+          ALTER ROLE demon_runtime SET row_security=on;
+          SQL
+          export DEMONS_EYE_RLS_CONTEXT_SECRET=ci-only-rls-context-signing-key-32bytes-minimum
+          python - <<'PY'
+          import os
+          import psycopg
+          secret = os.environ['DEMONS_EYE_RLS_CONTEXT_SECRET'].encode('utf-8')
+          with psycopg.connect('postgresql://postgres:pg-ci-bootstrap-strong@127.0.0.1:55432/demons_eye_test', autocommit=True) as db:
+              db.execute("INSERT INTO private.rls_context_secret(singleton,secret) VALUES(true,%s)", (secret,))
+          PY
+          python -m pytest -v tests/postgres
+      - name: Bandit SAST (blocking high severity)
+        run: python -m bandit -r demon_app.py demon_engine.py demon_agents.py analysis_worker.py contradiction_engine.py postgres_security.py research_verification.py rubric_engine.py venture_generation.py venture_intelligence.py scripts/sqlite_backup.py -ll -f json -o security-bandit-report.json
+      - name: Dependency audit (blocking known vulnerabilities)
+        run: python -m pip_audit -r requirements-demons-eye.txt --format json --output security-pip-audit-report.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: venture-security-reports
+          path: security-*-report.json
+      - name: Gitleaks source secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Trivy filesystem and dependency misconfiguration scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret,misconfig
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+      - name: Semgrep community SAST
+        run: python -m pip install semgrep && semgrep scan --config p/python --error --json --output security-semgrep-report.json demon_app.py demon_engine.py demon_agents.py analysis_worker.py contradiction_engine.py postgres_security.py research_verification.py rubric_engine.py venture_generation.py venture_intelligence.py scripts/sqlite_backup.py
+      - name: Secret scanning with detect-secrets
+        run: |
+          python -m pip install detect-secrets
+          python -m detect_secrets scan --all-files > security-detect-secrets-report.json
+          python -m detect_secrets audit --report security-detect-secrets-report.json
+      - name: Tracked-source credential pattern checks
+        shell: bash
+        run: |
+          if grep -RInE 'sk-[A-Za-z0-9]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|BEGIN (RSA|OPENSSH|EC) PRIVATE KEY' --include='*.py' --exclude-dir=.venv --exclude-dir=__pycache__ .; then echo 'Possible credential material found; investigate and rotate any genuine credential.'; exit 1; fi
+      - name: OWASP ZAP staging baseline DAST
+        if: ${{ vars.DEMON_DAST_TARGET != '' }}
+        run: docker run --rm -t ghcr.io/zaproxy/zaproxy:stable zap-baseline.py -t "${DEMON_DAST_TARGET}" -J security-zap-report.json -r security-zap-report.html
+        env:
+          DEMON_DAST_TARGET: ${{ vars.DEMON_DAST_TARGET }}
+      - name: Publish ZAP DAST limitation if no controlled staging target configured
+        if: ${{ vars.DEMON_DAST_TARGET == '' }}
+        run: |
+          echo "BLOCKED/NOT RUN: ZAP DAST requires a separately provisioned disposable staging target; no production target is scanned." >> "$GITHUB_STEP_SUMMARY"
+      - name: Schemathesis API fuzzing
+        env:
+          DEMONS_EYE_SECRET_KEY: ci-only-session-signing-key-not-a-production-credential-2026
+        run: |
+          python demon_app.py &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          sleep 3
+          python -m schemathesis run http://127.0.0.1:5051/openapi.json --checks all
+      - name: Build/test container image
+        if: ${{ hashFiles('Dockerfile') != '' }}
+        run: docker build -t demons-eye-ci:${{ github.sha }} .
